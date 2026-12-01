@@ -31,6 +31,7 @@ use goose::agents::platform_extensions::developer::shell::{
 };
 use goose::agents::AgentEvent;
 use goose::agents::SUBAGENT_TOOL_REQUEST_TYPE;
+use goose::output_token_limit::OutputTokenLimitTracker;
 use goose::permission::Permission;
 use goose::providers::base::{Provider, ProviderUsage};
 use goose::utils::safe_truncate;
@@ -129,6 +130,20 @@ pub(crate) fn derive_extension_name_from_command(cmd: &str, args: &[String]) -> 
 struct JsonOutput {
     messages: Vec<Message>,
     metadata: JsonMetadata,
+}
+
+/// Output-limit markers often arrive as empty messages of their own, and then
+/// they are the only record in structured output that the provider stopped early.
+fn json_output_messages(conversation: &Conversation) -> Vec<Message> {
+    conversation
+        .messages()
+        .iter()
+        .filter(|message| message.metadata.user_visible)
+        .map(Message::user_visible_content)
+        .filter(|message| {
+            !message.content.is_empty() || message.metadata.output_token_limit_reached
+        })
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -377,7 +392,7 @@ impl CliSession {
         });
 
         Ok(ExtensionConfig::External(
-            goose_agent::extension::ExtensionConfig::Stdio {
+            oi_kit_agent::extension::ExtensionConfig::Stdio {
                 name,
                 cmd,
                 args: parts,
@@ -414,7 +429,7 @@ impl CliSession {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unnamed".to_string());
 
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::StreamableHttp {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name,
             uri: extension_url.to_string(),
             envs: Envs::new(HashMap::new()),
@@ -1108,7 +1123,7 @@ impl CliSession {
             .services
             .session_manager
             .update(&self.session_id)
-            .usage(goose_providers::conversation::token_usage::Usage::new(
+            .usage(oi_kit_providers::conversation::token_usage::Usage::new(
                 Some(0),
                 Some(0),
                 Some(0),
@@ -1380,6 +1395,7 @@ impl CliSession {
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
         let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut thinking_header_shown = false;
+        let mut output_limit = OutputTokenLimitTracker::default();
         let run_started = Instant::now();
         let mut first_token_at: Option<Instant> = None;
         let mut last_usage: Option<ProviderUsage> = None;
@@ -1532,7 +1548,7 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
-                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, self.debug);
+                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut output_limit, self.debug);
                                     maybe_open_credits_top_up_url(
                                         &message,
                                         interactive,
@@ -1542,6 +1558,7 @@ impl CliSession {
                             }
                         }
                         Some(Ok(AgentEvent::Usage(usage))) => {
+                            output_limit.reset();
                             last_usage = Some(usage);
                         }
                         Some(Ok(AgentEvent::MessageUsage { .. })) => {}
@@ -1557,6 +1574,7 @@ impl CliSession {
                             );
                         }
                         Some(Ok(AgentEvent::HistoryReplaced(updated_conversation))) => {
+                            output_limit.reset();
                             self.messages = updated_conversation;
                         }
                         Some(Err(e)) => {
@@ -1648,7 +1666,7 @@ impl CliSession {
                 },
             };
             let json_output = JsonOutput {
-                messages: self.messages.user_visible_messages(),
+                messages: json_output_messages(&self.messages),
                 metadata,
             };
             println!("{}", serde_json::to_string_pretty(&json_output)?);
@@ -1943,9 +1961,9 @@ impl CliSession {
             console::style(format!("{} messages restored", messages.len())).dim()
         );
 
-        // Render each message
-        for message in &messages {
-            output::render_message(message, self.debug);
+        let mut output_limit = OutputTokenLimitTracker::default();
+        for message in self.messages.iter() {
+            output::render_message_with_state(message, self.debug, &mut output_limit);
         }
 
         println!();
@@ -2714,11 +2732,11 @@ fn handle_agent_error(e: &anyhow::Error, is_stream_json_mode: bool) {
         });
     }
 
-    if e.downcast_ref::<goose_providers::errors::ProviderError>()
+    if e.downcast_ref::<oi_kit_providers::errors::ProviderError>()
         .map(|provider_error| {
             matches!(
                 provider_error,
-                goose_providers::errors::ProviderError::ContextLengthExceeded(_)
+                oi_kit_providers::errors::ProviderError::ContextLengthExceeded(_)
             )
         })
         .unwrap_or(false)
@@ -2774,8 +2792,8 @@ fn format_elapsed_time(duration: std::time::Duration) -> String {
 fn build_switched_model_config(
     provider_name: &str,
     model_name: &str,
-    current_model_config: &goose_providers::model::ModelConfig,
-) -> Result<goose_providers::model::ModelConfig> {
+    current_model_config: &oi_kit_providers::model::ModelConfig,
+) -> Result<oi_kit_providers::model::ModelConfig> {
     goose::model_config::model_config_from_user_config(provider_name, model_name)
         .map(|config| {
             config
@@ -2797,6 +2815,33 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use test_case::test_case;
+
+    #[test]
+    fn json_output_keeps_a_separate_output_limit_marker() {
+        let mut marker = Message::assistant()
+            .with_id("chatcmpl-marker")
+            .with_visibility(true, false);
+        marker.metadata.output_token_limit_reached = true;
+        let conversation = Conversation::new_unvalidated([
+            Message::user().with_text("question"),
+            Message::assistant()
+                .with_id("chatcmpl-reasoning")
+                .with_thinking("reasoning until the budget runs out", ""),
+            Message::assistant().with_id("empty"),
+            marker,
+        ]);
+
+        let messages = json_output_messages(&conversation);
+
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, Some("chatcmpl-reasoning"), Some("chatcmpl-marker")]
+        );
+        assert!(messages[2].metadata.output_token_limit_reached);
+    }
 
     #[test]
     fn only_headless_terminal_failures_are_propagated() {
@@ -2925,7 +2970,7 @@ mod tests {
 
     #[test_case(
         "/usr/bin/my-server",
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: "my-server".into(),
             cmd: "/usr/bin/my-server".into(),
             args: vec![],
@@ -2941,7 +2986,7 @@ mod tests {
     )]
     #[test_case(
         "MY_SECRET=s3cret npx -y @modelcontextprotocol/server-everything",
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: "npx".into(),
             cmd: "npx".into(),
             args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
@@ -2957,7 +3002,7 @@ mod tests {
     )]
     #[test_case(
         r#""/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java" -classpath "/path/with spaces/lib.jar" Main"#,
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: "java".into(),
             cmd: "/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java".into(),
             args: vec!["-classpath".into(), "/path/with spaces/lib.jar".into(), "Main".into()],
@@ -2992,10 +3037,10 @@ mod tests {
         assert_eq!(absolute.name(), "memory");
         assert!(matches!(
             absolute,
-            ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio { cmd, .. }) if cmd == "/usr/local/bin/mcp"
+            ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio { cmd, .. }) if cmd == "/usr/local/bin/mcp"
         ));
         let config = CliSession::parse_stdio_extension("memory:API_KEY=k npx -y srv").unwrap();
-        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name,
             cmd,
             args,
@@ -3053,7 +3098,7 @@ mod tests {
             ("GOOSE_TOOLSHIM_OLLAMA_MODEL", None::<&str>),
         ]);
 
-        let current_model_config = goose_providers::model::ModelConfig {
+        let current_model_config = oi_kit_providers::model::ModelConfig {
             model_name: "gpt-4o".to_string(),
             context_limit: Some(128_000),
             temperature: Some(0.25),
@@ -3071,7 +3116,7 @@ mod tests {
 
         let switched =
             build_switched_model_config("openai", "gpt-5.4", &current_model_config).unwrap();
-        let expected = goose_providers::model::ModelConfig::new("gpt-5.4")
+        let expected = oi_kit_providers::model::ModelConfig::new("gpt-5.4")
             .with_canonical_limits("openai")
             .with_temperature(Some(0.25))
             .with_toolshim(true)
@@ -3098,12 +3143,12 @@ mod tests {
             ("GOOSE_THINKING_EFFORT", None::<&str>),
         ]);
 
-        let current = goose_providers::model::ModelConfig::new("gpt-5.4-high")
+        let current = oi_kit_providers::model::ModelConfig::new("gpt-5.4-high")
             .with_canonical_limits("openai");
         assert_eq!(current.model_name, "gpt-5.4");
         assert_eq!(
             current.thinking_effort(),
-            Some(goose_providers::thinking::ThinkingEffort::High)
+            Some(oi_kit_providers::thinking::ThinkingEffort::High)
         );
 
         let switched = build_switched_model_config("openai", "gpt-5.4", &current).unwrap();
@@ -3131,7 +3176,7 @@ mod tests {
 
     #[test_case(
         "https://mcp.kiwi.com", 300,
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::StreamableHttp {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name: "mcp_kiwi_com".into(),
             uri: "https://mcp.kiwi.com".into(),
             envs: Envs::default(),
@@ -3150,7 +3195,7 @@ mod tests {
     )]
     #[test_case(
         "http://localhost:8080/api", 300,
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::StreamableHttp {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name: "localhost_8080_api".into(),
             uri: "http://localhost:8080/api".into(),
             envs: Envs::default(),
@@ -3169,7 +3214,7 @@ mod tests {
     )]
     #[test_case(
         "http://localhost:9090/other", 300,
-        ExtensionConfig::External(goose_agent::extension::ExtensionConfig::StreamableHttp {
+        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name: "localhost_9090_other".into(),
             uri: "http://localhost:9090/other".into(),
             envs: Envs::default(),
@@ -3210,8 +3255,8 @@ mod tests {
 
         sm.update(&old.id)
             .provider_name("anthropic")
-            .model_config(goose_providers::model::ModelConfig::new("test-model"))
-            .accumulated_usage(goose_providers::conversation::token_usage::Usage::new(
+            .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
+            .accumulated_usage(oi_kit_providers::conversation::token_usage::Usage::new(
                 Some(100),
                 Some(50),
                 Some(150),
@@ -3276,19 +3321,19 @@ mod tests {
 
         async fn stream(
             &self,
-            _model_config: &goose_providers::model::ModelConfig,
+            _model_config: &oi_kit_providers::model::ModelConfig,
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
         ) -> std::result::Result<
             goose::providers::base::MessageStream,
-            goose_providers::errors::ProviderError,
+            oi_kit_providers::errors::ProviderError,
         > {
             Ok(goose::providers::base::stream_from_single_message(
                 Message::assistant().with_text("stub reply"),
                 ProviderUsage::new(
                     "stub".to_string(),
-                    goose_providers::conversation::token_usage::Usage::default(),
+                    oi_kit_providers::conversation::token_usage::Usage::default(),
                 ),
             ))
         }
@@ -3324,7 +3369,7 @@ mod tests {
         services
             .update_provider(
                 Arc::new(StubProvider),
-                goose_providers::model::ModelConfig::new("stub-model"),
+                oi_kit_providers::model::ModelConfig::new("stub-model"),
                 &session.id,
             )
             .await

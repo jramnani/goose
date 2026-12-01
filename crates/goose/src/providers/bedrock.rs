@@ -20,12 +20,12 @@ use aws_sdk_bedrockruntime::types::error::ConverseStreamOutputError;
 use aws_sdk_bedrockruntime::{types as bedrock, Client};
 use base64::Engine;
 use futures::future::BoxFuture;
-use goose_providers::conversation::token_usage::{ProviderUsage, Usage};
-use goose_providers::errors::ProviderError;
-use goose_providers::formats::openai::extract_reasoning_effort;
-use goose_providers::formats::openai_responses::create_responses_request;
-use goose_providers::model::ModelConfig;
-use goose_providers::request_log::{start_log, LoggerHandleExt};
+use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
+use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::formats::openai::extract_reasoning_effort;
+use oi_kit_providers::formats::openai_responses::create_responses_request;
+use oi_kit_providers::model::ModelConfig;
+use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use rmcp::model::{object, CallToolRequestParams, ErrorCode, ErrorData, Tool};
 use serde_json::Value;
@@ -420,7 +420,7 @@ impl BedrockProvider {
             }
         }
 
-        let response = goose_providers::http_status::send_bounded(
+        let response = oi_kit_providers::http_status::send_bounded(
             req,
             std::time::Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS),
         )
@@ -759,6 +759,14 @@ struct StreamBlockState {
     stop_reason: Option<bedrock::StopReason>,
 }
 
+fn is_model_output(event: &bedrock::ConverseStreamOutput) -> bool {
+    matches!(
+        event,
+        bedrock::ConverseStreamOutput::ContentBlockStart(_)
+            | bedrock::ConverseStreamOutput::ContentBlockDelta(_)
+    )
+}
+
 /// Convert a single `ConverseStream` event into zero or more [`Message`]s
 /// ready to be yielded, plus token usage when the event carries it.
 ///
@@ -865,7 +873,7 @@ fn process_stream_event(
                             }),
                         Err(_) => Err(ErrorData::new(
                             ErrorCode::INVALID_PARAMS,
-                            goose_providers::json::truncation_error_message(&input_json)
+                            oi_kit_providers::json::truncation_error_message(&input_json)
                                 .unwrap_or_else(|| {
                                     format!("Could not parse tool arguments: {}", input_json)
                                 }),
@@ -955,7 +963,7 @@ fn output_token_limit_marker(
     }
 }
 
-impl goose_providers::base::ProviderDescriptor for BedrockProvider {
+impl oi_kit_providers::base::ProviderDescriptor for BedrockProvider {
     fn metadata() -> ProviderMetadata {
         let models = BEDROCK_MODEL_TABLE
             .iter()
@@ -1025,7 +1033,7 @@ impl Provider for BedrockProvider {
                 .context_limit
                 .map(|limit| (entry.name.to_string(), limit as usize))
         });
-        goose_providers::context_limit::ContextLimitResolver::new(&self.name)
+        oi_kit_providers::context_limit::ContextLimitResolver::new(&self.name)
             .with_configured_limits(configured_limits)
             .resolve(model, override_limit, || async { Ok(None) })
             .await
@@ -1125,6 +1133,7 @@ impl Provider for BedrockProvider {
             let message_id = format!("msg_{}", uuid::Uuid::new_v4());
             let mut full_text = String::new();
             let mut final_usage: Option<ProviderUsage> = None;
+            let mut first_token_at = None;
 
             loop {
                 let event = event_stream.recv().await.map_err(|err| {
@@ -1174,6 +1183,10 @@ impl Provider for BedrockProvider {
                 })?;
                 let Some(event) = event else { break };
 
+                if is_model_output(&event) {
+                    first_token_at.get_or_insert_with(chrono::Utc::now);
+                }
+
                 let (messages, usage) = process_stream_event(event, &mut state, &message_id);
                 if let Some(usage) = usage {
                     final_usage = Some(ProviderUsage::new(model_name.clone(), usage));
@@ -1201,9 +1214,9 @@ impl Provider for BedrockProvider {
                 yield (Some(message), None);
             }
 
-            let mut usage = final_usage.unwrap_or_else(|| {
-                ProviderUsage::new(model_name.clone(), Usage::default())
-            });
+            let mut usage = final_usage
+                .unwrap_or_else(|| ProviderUsage::new(model_name.clone(), Usage::default()))
+                .with_first_token_at(first_token_at);
             if let Some(reason) = stop_reason.as_ref().map(|reason| reason.as_str().to_string()) {
                 usage.finish_reasons = Some(vec![reason]);
             }
@@ -1256,7 +1269,7 @@ fn map_converse_stream_error(err: ConverseStreamError) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose_providers::base::ProviderDescriptor as _;
+    use oi_kit_providers::base::ProviderDescriptor as _;
     use serial_test::serial;
 
     fn create_mock_provider_and_model(model_name: &str) -> (BedrockProvider, ModelConfig) {
@@ -2085,6 +2098,19 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.total_tokens, Some(150));
+    }
+
+    #[test]
+    fn test_is_model_output() {
+        assert!(is_model_output(&tool_start_event(0, "tool-1", "shell")));
+        assert!(is_model_output(&delta_event(
+            0,
+            bedrock::ContentBlockDelta::Text("Hi".to_string())
+        )));
+        assert!(!is_model_output(&stop_event(0)));
+        assert!(!is_model_output(&message_stop(
+            bedrock::StopReason::EndTurn
+        )));
     }
 
     #[test]

@@ -2,9 +2,9 @@ use crate::config::paths::Paths;
 use crate::config::GooseMode;
 use crate::providers::private_file::{private_file_target_path, write_private_file};
 use fs2::FileExt;
-use goose_providers::thinking::ThinkingEffort;
 #[cfg(feature = "system-keyring")]
 use keyring::Entry;
+use oi_kit_providers::thinking::ThinkingEffort;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -866,6 +866,21 @@ impl Config {
         self.save_values(&values)
     }
 
+    pub(crate) fn update_write_config(
+        &self,
+        update: impl FnOnce(&mut Mapping) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.guard.lock().unwrap();
+        let mut values = match std::fs::read_to_string(self.write_path()) {
+            Ok(content) => parse_yaml_content(&content)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Mapping::new(),
+            Err(error) => return Err(error.into()),
+        };
+        update(&mut values)?;
+        self.save_values(&values)?;
+        Ok(())
+    }
+
     /// Set a configuration value in the config file (non-secret).
     ///
     /// This will immediately write the value to the config file. The value
@@ -1404,6 +1419,10 @@ impl Config {
         self.get_param::<bool>("OPENAI_STORE").ok()
     }
 
+    pub fn get_openai_daybreak(&self) -> bool {
+        self.get_param::<bool>("OPENAI_DAYBREAK").unwrap_or(false)
+    }
+
     fn legacy_thinking_effort(&self) -> Option<ThinkingEffort> {
         if let Ok(value) = self.get_param::<String>("CLAUDE_THINKING_TYPE") {
             if let Some(effort) = match value.to_lowercase().as_str() {
@@ -1484,6 +1503,9 @@ pub fn load_init_config_from_workspace() -> Result<Mapping, ConfigError> {
 
 impl crate::agents::extension_config::ExtensionConfigResolver for Config {
     fn get_secret(&self, key: &str) -> anyhow::Result<String> {
+        if let Some(secret) = crate::agents::extension_config::client_secret(key) {
+            return secret;
+        }
         Ok(self.get_secret::<String>(key)?)
     }
 }

@@ -2,20 +2,21 @@ use crate::session::builder::ExtensionFailure;
 use anstream::{adapter::strip_str, eprintln, println};
 use bat::WrappingMode;
 use console::{measure_text_width, style, Color, StyledObject, Term};
-use goose::agents::final_output_tool::FINAL_OUTPUT_TOOL_NAME;
 use goose::agents::platform_extensions::todo::TODO_WRITE_TOOL_NAME_COMPLETE;
 use goose::config::Config;
 use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, SystemNotificationContent, SystemNotificationType,
     ToolNameParts, ToolRequest, ToolResponse,
 };
+use goose::output_token_limit::{OutputTokenLimit, OutputTokenLimitTracker};
 use goose::providers::canonical_cost::estimate_model_cost;
 #[cfg(target_os = "windows")]
 use goose::subprocess::SubprocessExt;
 use goose::utils::safe_truncate;
-use goose_providers::conversation::token_usage::Usage;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use rmcp::model::{CallToolRequestParams, JsonObject, PromptArgument, Role};
+use oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME;
+use oi_kit_providers::conversation::token_usage::Usage;
+use rmcp::model::{CallToolRequestParams, JsonObject, PromptArgument};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -31,6 +32,10 @@ pub const DEFAULT_CLI_LIGHT_THEME: &str = "GitHub";
 pub const DEFAULT_CLI_DARK_THEME: &str = "zenburn";
 const OUTPUT_TOKEN_LIMIT_WARNING: &str =
     "Warning: Response reached the model's output-token limit and may be incomplete.";
+const EMPTY_OUTPUT_TOKEN_LIMIT_WARNING: &str =
+    "Warning: Response reached the model's output-token limit before returning content.";
+const REASONING_OUTPUT_TOKEN_LIMIT_WARNING: &str =
+    "Warning: Reasoning used the model's output-token budget before producing an answer. Resend your message or run /compact to continue.";
 
 fn accent<T: Display>(value: T) -> StyledObject<T> {
     style(value).cyan()
@@ -301,13 +306,24 @@ pub fn set_thinking_message(s: &String) {
     }
 }
 
+const LEGACY_FINAL_OUTPUT_TOOL_NAME: &str = "recipe__final_output";
+
 fn is_final_output_request(req: &ToolRequest) -> bool {
-    req.tool_call
-        .as_ref()
-        .is_ok_and(|call| call.name == FINAL_OUTPUT_TOOL_NAME)
+    req.tool_call.as_ref().is_ok_and(|call| {
+        call.name == FINAL_OUTPUT_TOOL_NAME || call.name == LEGACY_FINAL_OUTPUT_TOOL_NAME
+    })
 }
 
 pub fn render_message(message: &Message, debug: bool) {
+    render_message_with_state(message, debug, &mut OutputTokenLimitTracker::default());
+}
+
+pub fn render_message_with_state(
+    message: &Message,
+    debug: bool,
+    output_limit: &mut OutputTokenLimitTracker,
+) {
+    let limit = output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -368,8 +384,8 @@ pub fn render_message(message: &Message, debug: bool) {
         }
     }
 
-    if reached_output_token_limit(&message) {
-        render_output_token_limit_warning();
+    if let Some(limit) = limit {
+        println!("\n{}", warning(output_token_limit_warning(limit)));
     }
     let _ = std::io::stdout().flush();
 }
@@ -380,8 +396,10 @@ pub fn render_message_streaming(
     message: &Message,
     buffer: &mut MarkdownBuffer,
     thinking_header_shown: &mut bool,
+    output_limit: &mut OutputTokenLimitTracker,
     debug: bool,
 ) {
+    let limit = output_limit.observe(message);
     if !message.is_user_visible() {
         return;
     }
@@ -470,19 +488,19 @@ pub fn render_message_streaming(
         }
     }
 
-    if reached_output_token_limit(&message) {
+    if let Some(limit) = limit {
         flush_markdown_buffer(buffer, theme);
-        render_output_token_limit_warning();
+        println!("\n{}", warning(output_token_limit_warning(limit)));
     }
     let _ = std::io::stdout().flush();
 }
 
-fn reached_output_token_limit(message: &Message) -> bool {
-    message.role == Role::Assistant && message.metadata.output_token_limit_reached
-}
-
-fn render_output_token_limit_warning() {
-    println!("\n{}", warning(OUTPUT_TOKEN_LIMIT_WARNING));
+fn output_token_limit_warning(limit: OutputTokenLimit) -> &'static str {
+    match limit {
+        OutputTokenLimit::Partial => OUTPUT_TOKEN_LIMIT_WARNING,
+        OutputTokenLimit::Empty => EMPTY_OUTPUT_TOKEN_LIMIT_WARNING,
+        OutputTokenLimit::Reasoning => REASONING_OUTPUT_TOKEN_LIMIT_WARNING,
+    }
 }
 
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
@@ -582,9 +600,14 @@ fn render_thinking_streaming(
             println!("\n{}", style("Thinking:").dim().italic());
             *header_shown = true;
         }
-        print!("{}", style(text).dim());
-        let _ = std::io::stdout().flush();
+        let mut stdout = std::io::stdout();
+        let _ = write_thinking_chunk(&mut stdout, text);
+        let _ = stdout.flush();
     }
+}
+
+fn write_thinking_chunk<W: Write>(out: &mut W, text: &str) -> std::io::Result<()> {
+    write!(out, "{}", style(sanitize_terminal_output(text)).dim())
 }
 
 fn render_tool_request(req: &ToolRequest, theme: Theme, debug: bool) {
@@ -651,11 +674,15 @@ fn render_tool_response(resp: &ToolResponse, debug: bool) {
     }
 }
 
-pub(super) fn sanitize_terminal_line(line: &str) -> String {
-    strip_str(line)
+fn sanitize_terminal_output(text: &str) -> String {
+    strip_str(text)
         .flat_map(str::chars)
-        .filter(|character| *character == '\t' || !character.is_control())
+        .filter(|character| matches!(*character, '\n' | '\t') || !character.is_control())
         .collect()
+}
+
+pub(super) fn sanitize_terminal_line(line: &str) -> String {
+    sanitize_terminal_output(line)
 }
 
 fn sanitize_tool_confirmation_line(line: &str) -> String {
@@ -1145,7 +1172,8 @@ pub fn env_no_color() -> bool {
 
 fn print_markdown(content: &str, theme: Theme) {
     if std::io::stdout().is_terminal() {
-        if let Some((before, table, after)) = extract_markdown_table(content) {
+        let content = sanitize_terminal_output(content);
+        if let Some((before, table, after)) = extract_markdown_table(&content) {
             if !before.is_empty() {
                 print_markdown_raw(&before, theme);
             }
@@ -1154,7 +1182,7 @@ fn print_markdown(content: &str, theme: Theme) {
                 print_markdown(after, theme);
             }
         } else {
-            print_markdown_raw(content, theme);
+            print_markdown_raw(&content, theme);
         }
     } else {
         print!("{}", content);
@@ -1749,6 +1777,19 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn recognizes_current_and_legacy_final_output_calls() {
+        let is_final_output = |name: &str| {
+            let message = Message::assistant()
+                .with_tool_request("call", Ok(CallToolRequestParams::new(name.to_string())));
+            is_final_output_request(message.content[0].as_tool_request().unwrap())
+        };
+
+        assert!(is_final_output(FINAL_OUTPUT_TOOL_NAME));
+        assert!(is_final_output("recipe__final_output"));
+        assert!(!is_final_output("developer__shell"));
+    }
+
+    #[test]
     fn recent_lines_accumulate_across_updates() {
         let mut recent_lines = VecDeque::new();
         let mut rendered = String::new();
@@ -1774,6 +1815,42 @@ mod tests {
             sanitize_terminal_line("before\x08after\x07\r\tvisible"),
             "beforeafter\tvisible"
         );
+    }
+
+    #[test]
+    fn markdown_sanitizer_strips_alt_screen_and_osc52() {
+        assert_eq!(
+            sanitize_terminal_output("safe \x1b[?1049h after"),
+            "safe  after"
+        );
+        assert_eq!(
+            sanitize_terminal_output("before\x1b]52;c;VEVTVA==\x07after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            sanitize_terminal_output("before\x1b]52;c;VEVTVA==\x1b\\after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            sanitize_terminal_output("# Title\n\n- item\n"),
+            "# Title\n\n- item\n"
+        );
+    }
+
+    #[test]
+    fn streaming_thinking_chunk_strips_osc52_and_private_modes() {
+        let mut out = Vec::new();
+        write_thinking_chunk(
+            &mut out,
+            "think \x1b]52;c;VEVTVA==\x07 more \x1b[?1049h\x1b[?25l done\n",
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("]52;"), "{rendered:?}");
+        assert!(!rendered.contains("[?1049h"), "{rendered:?}");
+        assert!(!rendered.contains("[?25l"), "{rendered:?}");
+        assert!(rendered.contains("think "));
+        assert!(rendered.contains(" done\n"));
     }
 
     #[test]
@@ -2050,6 +2127,21 @@ mod tests {
             get_credits_top_up_url(&message).as_deref(),
             Some("https://router.tetrate.ai/billing")
         );
+    }
+
+    #[test]
+    fn output_token_limit_warning_names_each_limit_kind() {
+        let cases = [
+            (OutputTokenLimit::Partial, OUTPUT_TOKEN_LIMIT_WARNING),
+            (OutputTokenLimit::Empty, EMPTY_OUTPUT_TOKEN_LIMIT_WARNING),
+            (
+                OutputTokenLimit::Reasoning,
+                REASONING_OUTPUT_TOKEN_LIMIT_WARNING,
+            ),
+        ];
+        for (limit, expected) in cases {
+            assert_eq!(output_token_limit_warning(limit), expected);
+        }
     }
 
     #[test]

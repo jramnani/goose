@@ -1,16 +1,17 @@
 use crate::acp::custom_notifications::*;
 use crate::acp::custom_requests::*;
 pub(super) use crate::acp::response_builder::{
-    agent_thinking_effort_support, build_config_options, build_mode_state, build_model_state,
-    build_provider_options, build_session_info, build_session_setup_config,
+    active_run_meta, agent_thinking_effort_support, build_config_options, build_mode_state,
+    build_model_state, build_provider_options, build_session_info,
+    build_session_info_with_active_run, build_session_setup_config,
     send_session_setup_notifications, session_meta, session_provider_selection,
     session_response_meta, should_refresh_inventory_for_session_init,
 };
 use crate::acp::tool_call_notifier::ToolCallNotifier;
 use crate::acp::{PermissionDecision, ACP_CURRENT_MODEL};
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
-use crate::agents::extension_manager::ClientContext;
-use crate::agents::mcp_client::GooseMcpHostInfo;
+use crate::agents::extension_config::hold_client_secret;
+use crate::agents::extension_manager::client_context;
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
 };
@@ -28,6 +29,7 @@ use crate::conversation::message::{
     ToolConfirmationRequest, ToolRequest, ToolResponse,
 };
 use crate::conversation::Conversation;
+use crate::output_token_limit::OutputTokenLimitTracker;
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::Provider;
@@ -46,15 +48,16 @@ use agent_client_protocol::schema::v1::{
     AuthenticateResponse, CancelNotification, CloseSessionRequest, CloseSessionResponse,
     ConfigOptionUpdate, ContentBlock, Cost, CurrentModeUpdate, DeleteSessionRequest,
     DeleteSessionResponse, EmbeddedResourceResource, ForkSessionRequest, ForkSessionResponse,
-    ImageContent, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer,
-    Meta, NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResourceLink, SessionCapabilities, SessionCloseCapabilities,
-    SessionConfigOption, SessionDeleteCapabilities, SessionId, SessionInfoUpdate,
-    SessionListCapabilities, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCallId, ToolCallUpdate, Usage, UsageUpdate,
+    HttpHeader, ImageContent, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    McpCapabilities, McpServer, Meta, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, ResourceLink, SessionCapabilities,
+    SessionCloseCapabilities, SessionConfigOption, SessionDeleteCapabilities, SessionId,
+    SessionInfoUpdate, SessionListCapabilities, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCallId, ToolCallUpdate, Usage,
+    UsageUpdate,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatchFrom;
@@ -66,7 +69,8 @@ use anyhow::Result;
 use fs_err as fs;
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, BoxStream, StreamExt};
-use goose_providers::errors::ProviderError;
+use oi_kit_agent::mcp::client::GooseMcpHostInfo;
+use oi_kit_providers::errors::ProviderError;
 use rmcp::model::{
     Annotations as RmcpAnnotations, ImageContent as RmcpImageContent, Role,
     TextContent as RmcpTextContent,
@@ -516,7 +520,7 @@ fn mcp_server_to_extension_config(mcp_server: McpServer) -> Result<ExtensionConf
         McpServer::Stdio(stdio) => {
             let timeout = extract_timeout_from_meta(&stdio.meta);
             Ok(ExtensionConfig::External(
-                goose_agent::extension::ExtensionConfig::Stdio {
+                oi_kit_agent::extension::ExtensionConfig::Stdio {
                     name: stdio.name,
                     description: String::new(),
                     cmd: stdio.command.to_string_lossy().to_string(),
@@ -532,18 +536,16 @@ fn mcp_server_to_extension_config(mcp_server: McpServer) -> Result<ExtensionConf
         }
         McpServer::Http(http) => {
             let timeout = extract_timeout_from_meta(&http.meta);
+            let mut env_keys = vec![];
+            let headers = client_http_headers(http.headers, &mut env_keys);
             Ok(ExtensionConfig::External(
-                goose_agent::extension::ExtensionConfig::StreamableHttp {
+                oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
                     name: http.name,
                     description: String::new(),
                     uri: http.url,
                     envs: Envs::default(),
-                    env_keys: vec![],
-                    headers: http
-                        .headers
-                        .into_iter()
-                        .map(|h| (h.name, h.value))
-                        .collect(),
+                    env_keys,
+                    headers,
                     timeout,
                     socket: None,
                     client_id: None,
@@ -557,6 +559,26 @@ fn mcp_server_to_extension_config(mcp_server: McpServer) -> Result<ExtensionConf
         McpServer::Sse(_) => Err("SSE is unsupported, migrate to streamable_http".to_string()),
         _ => Err("Unknown MCP server type".to_string()),
     }
+}
+
+/// Turns the HTTP headers an ACP client sent with an MCP server into config
+/// headers. Effectively treats all headers sent over MCP as sensitive. ACP
+/// spec requires re-sending on resumption, so they need not be persisted
+fn client_http_headers(
+    headers: Vec<HttpHeader>,
+    env_keys: &mut Vec<String>,
+) -> HashMap<String, String> {
+    headers
+        .into_iter()
+        .map(|header| {
+            let key = hold_client_secret(header.value);
+            let placeholder = format!("${{{key}}}");
+            if !env_keys.contains(&key) {
+                env_keys.push(key);
+            }
+            (header.name, placeholder)
+        })
+        .collect()
 }
 
 fn mcp_server_configs(
@@ -692,7 +714,7 @@ fn push_or_replace_extension(extensions: &mut Vec<ExtensionConfig>, extension: E
 
 fn resolve_default_provider_model_config(
     config: &Config,
-) -> Result<(String, goose_providers::model::ModelConfig), agent_client_protocol::Error> {
+) -> Result<(String, oi_kit_providers::model::ModelConfig), agent_client_protocol::Error> {
     let resolved_provider = config.get_goose_provider().map_err(|error| {
         agent_client_protocol::Error::internal_error()
             .data(format!("Failed to resolve provider: {}", error))
@@ -896,7 +918,7 @@ impl AcpConnection {
                 session_id,
                 self.connection_id,
                 Attachment {
-                    client: ClientContext::new(&self.services.goose_platform, None),
+                    client: client_context(&self.services.goose_platform, None),
                     session_names: None,
                 },
                 run_id,
@@ -1104,7 +1126,7 @@ impl AcpConnection {
                 .get_or_init(|| spawn_session_name_update_notifier(cx.clone()))
                 .clone()
         });
-        let client = ClientContext::new(
+        let client = client_context(
             &self.services.goose_platform,
             self.client_mcp_host_info.get().cloned(),
         );
@@ -1423,9 +1445,12 @@ impl AcpConnection {
                     self.handle_form_elicitation(
                         cx,
                         session_id,
-                        id,
-                        elicitation_message,
-                        requested_schema,
+                        &target.session_id,
+                        elicitation::PendingFormElicitation {
+                            id,
+                            message: elicitation_message,
+                            requested_schema,
+                        },
                         message_meta_without_steer(message),
                     )
                     .await?;
@@ -1757,7 +1782,7 @@ fn status_message_from_system_notification(
     }
 }
 
-/// Conversion to the sdk-types wire mirror carried by `message_usage`.
+/// Conversion to the acp-types wire mirror carried by `message_usage`.
 fn message_usage_update(
     message_id: Option<String>,
     usage: &crate::conversation::message::MessageUsage,
@@ -1955,20 +1980,6 @@ impl AcpConnection {
         Ok(active_run_id)
     }
 
-    fn active_run_meta(active_run_id: Option<&str>) -> Meta {
-        let mut goose = serde_json::Map::new();
-        goose.insert(
-            "activeRunId".to_string(),
-            active_run_id
-                .map(|run_id| serde_json::Value::String(run_id.to_string()))
-                .unwrap_or(serde_json::Value::Null),
-        );
-
-        let mut meta = serde_json::Map::new();
-        meta.insert("goose".to_string(), serde_json::Value::Object(goose));
-        meta
-    }
-
     fn send_active_run_update(
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
@@ -1977,7 +1988,7 @@ impl AcpConnection {
         cx.send_notification(SessionNotification::new(
             session_id.clone(),
             SessionUpdate::SessionInfoUpdate(
-                SessionInfoUpdate::new().meta(Self::active_run_meta(active_run_id)),
+                SessionInfoUpdate::new().meta(active_run_meta(active_run_id)),
             ),
         ))
     }
@@ -2112,6 +2123,7 @@ impl AcpConnection {
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
         let mut output_token_limit_reached = false;
+        let mut output_limit = OutputTokenLimitTracker::default();
         let mut tool_requests = HashMap::new();
         let mut chain_tracker = ToolChainTracker::default();
         let mut last_message_was_error = false;
@@ -2135,7 +2147,8 @@ impl AcpConnection {
                             .data(format!("Session not found: {session_id}")));
                     }
 
-                    populate_output_token_limit_content(&mut message);
+                    let limit = output_limit.observe(&message);
+                    populate_output_token_limit_content(&mut message, limit);
                     last_message_was_error = message.error_kind().is_some();
                     for content_item in &message.content {
                         if let MessageContent::ToolRequest(tool_request) = content_item {
@@ -2190,6 +2203,7 @@ impl AcpConnection {
                     }
                 }
                 Ok(crate::agents::AgentEvent::Usage(_)) => {
+                    output_limit.reset();
                     // Both agent loops persist usage before emitting this event. A failed
                     // mid-turn update must not abort the turn; the end-of-turn update
                     // still reports errors.
@@ -2206,6 +2220,22 @@ impl AcpConnection {
                     }
                 }
                 Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => {
+                    output_limit.reset();
+                    if let Err(error) = self
+                        .send_session_usage_updates(
+                            cx,
+                            acp_session_id,
+                            session_id,
+                            &mut context_limit,
+                        )
+                        .await
+                    {
+                        warn!(
+                            session_id,
+                            ?error,
+                            "Failed to send post-compaction usage update"
+                        );
+                    }
                     if self.supports_goose_custom_notifications() {
                         cx.send_notification(GooseSessionNotification {
                             session_id: session_id.to_string(),
@@ -2725,16 +2755,17 @@ mod tests {
     use super::*;
     use crate::session::session_manager::SessionType;
     use agent_client_protocol::schema::v1::{
-        EmbeddedResource, EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse,
-        McpServerStdio, PermissionOptionId, ResourceLink, Role as AcpRole,
-        SelectedPermissionOutcome, TextResourceContents,
+        EmbeddedResource, EnvVariable, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+        PermissionOptionId, ResourceLink, Role as AcpRole, SelectedPermissionOutcome,
+        TextResourceContents,
     };
-    use goose_providers::conversation::token_usage::Usage as TokenUsage;
-    use goose_providers::thinking::{
+    use oi_kit_providers::conversation::token_usage::Usage as TokenUsage;
+    use oi_kit_providers::thinking::{
         ThinkingEffortCapability, ThinkingEffortOption, ThinkingEffortSupport,
     };
     use std::io::Write;
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::NamedTempFile;
     use test_case::test_case;
 
@@ -2786,7 +2817,7 @@ mod tests {
 
         async fn stream(
             &self,
-            _model_config: &goose_providers::model::ModelConfig,
+            _model_config: &oi_kit_providers::model::ModelConfig,
             _system: &str,
             _messages: &[Message],
             _tools: &[rmcp::model::Tool],
@@ -3191,7 +3222,7 @@ extensions:
         assert_eq!(extensions.len(), 1);
         match &extensions[0] {
             ExtensionConfig::External(
-                goose_agent::extension::ExtensionConfig::StreamableHttp { name, uri, .. },
+                oi_kit_agent::extension::ExtensionConfig::StreamableHttp { name, uri, .. },
             ) => {
                 assert_eq!(name, "zed-mcp");
                 assert_eq!(uri, "http://localhost/new");
@@ -3274,7 +3305,7 @@ extensions:
                 .args(vec!["stdio".into()])
                 .env(vec![EnvVariable::new("GITHUB_PERSONAL_ACCESS_TOKEN", "ghp_xxxxxxxxxxxx")])
         ),
-        Ok(ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        Ok(ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: "github".into(),
             description: String::new(),
             cmd: "/path/to/github-mcp-server".into(),
@@ -3296,18 +3327,14 @@ extensions:
     #[test_case(
         McpServer::Http(
             McpServerHttp::new("github", "https://api.githubcopilot.com/mcp/")
-                .headers(vec![HttpHeader::new("Authorization", "Bearer ghp_xxxxxxxxxxxx")])
         ),
-        Ok(ExtensionConfig::External(goose_agent::extension::ExtensionConfig::StreamableHttp {
+        Ok(ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name: "github".into(),
             description: String::new(),
             uri: "https://api.githubcopilot.com/mcp/".into(),
             envs: Envs::default(),
             env_keys: vec![],
-            headers: HashMap::from([(
-                "Authorization".into(),
-                "Bearer ghp_xxxxxxxxxxxx".into()
-            )]),
+            headers: HashMap::new(),
             timeout: None,
             socket: None,
             client_id: None,
@@ -3326,6 +3353,51 @@ extensions:
         expected: Result<ExtensionConfig, String>,
     ) {
         assert_eq!(mcp_server_to_extension_config(input), expected);
+    }
+
+    #[tokio::test]
+    async fn mcp_headers_are_held_in_memory() {
+        let token = "Bearer unit-test-secret-header";
+        let server = McpServer::Http(
+            McpServerHttp::new("github", "https://example.com/mcp").headers(vec![
+                HttpHeader::new("Authorization", token),
+                HttpHeader::new("X-Trace", "trace-value"),
+            ]),
+        );
+
+        let config = mcp_server_to_extension_config(server.clone()).unwrap();
+        assert_eq!(mcp_server_to_extension_config(server).unwrap(), config);
+        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
+            headers,
+            env_keys,
+            ..
+        }) = &config
+        else {
+            panic!("expected streamable http config");
+        };
+        assert_eq!(env_keys.len(), 2);
+        for (name, key) in [("Authorization", &env_keys[0]), ("X-Trace", &env_keys[1])] {
+            assert_eq!(headers[name], format!("${{{key}}}"));
+        }
+        let stored = serde_json::to_string(&config).unwrap();
+        assert!(!stored.contains(token));
+        assert!(!stored.contains("trace-value"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new_with_file_secrets(
+            dir.path().join("config.yaml"),
+            dir.path().join("secrets.yaml"),
+        )
+        .unwrap();
+        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
+            headers,
+            ..
+        }) = config.resolve(&cfg).await.unwrap()
+        else {
+            panic!("expected streamable http config");
+        };
+        assert_eq!(headers["Authorization"], token);
+        assert_eq!(headers["X-Trace"], "trace-value");
     }
 
     fn new_resource_link(content: &str) -> anyhow::Result<(ResourceLink, NamedTempFile)> {
@@ -3704,7 +3776,7 @@ print(\"hello, world\")
             TokenUsage::default(),
         );
         session.model_config = Some(
-            goose_providers::model::ModelConfig::new("test-model")
+            oi_kit_providers::model::ModelConfig::new("test-model")
                 .with_context_limit(Some(258_000)),
         );
         let totals = SessionUsageTotals {
@@ -3918,7 +3990,7 @@ print(\"hello, world\")
             .services
             .update_provider(
                 provider.clone(),
-                goose_providers::model::ModelConfig::new("gpt-4o").with_merged_request_params(
+                oi_kit_providers::model::ModelConfig::new("gpt-4o").with_merged_request_params(
                     HashMap::from([("thinking_effort".to_string(), serde_json::json!("xhigh"))]),
                 ),
                 &session.id,
@@ -3931,7 +4003,7 @@ print(\"hello, world\")
                 &session.id,
                 server.connection_id,
                 Attachment {
-                    client: ClientContext::new(&GoosePlatform::GooseCli, None),
+                    client: client_context(&GoosePlatform::GooseCli, None),
                     session_names: None,
                 },
             )
@@ -4001,5 +4073,148 @@ print(\"hello, world\")
             .await
             .unwrap();
         client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_info_reports_each_sessions_active_run_from_the_shared_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let provider_factory: AcpProviderFactory = Arc::new(|_provider_name| {
+            Box::pin(async { Err(anyhow::anyhow!("unused provider factory")) })
+        });
+        // One set of services, two connections: that is what AcpServer hands to two
+        // ACP clients, and the run registry lives on the shared services.
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::GooseCli,
+        ));
+        let new_connection = {
+            let provider_factory = provider_factory.clone();
+            let services = services.clone();
+            let config_dir = root.path().to_path_buf();
+            move || {
+                let provider_factory = provider_factory.clone();
+                let services = services.clone();
+                let config_dir = config_dir.clone();
+                async move {
+                    let live_voice =
+                        Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()));
+                    Arc::new(
+                        AcpConnection::new(AcpConnectionOptions {
+                            provider_factory,
+                            builtin_selection: AcpBuiltinSelection::default(),
+                            config_dir,
+                            services,
+                            additional_source_roots: Vec::new(),
+                            session_cwd: None,
+                            live_voice,
+                        })
+                        .await
+                        .unwrap(),
+                    )
+                }
+            }
+        };
+        let _owner = new_connection().await;
+        let observer = new_connection().await;
+
+        let mut sessions = Vec::new();
+        for title in ["First run probe", "Second run probe"] {
+            sessions.push(
+                services
+                    .session_manager
+                    .create_session(
+                        root.path().to_path_buf(),
+                        title.to_string(),
+                        SessionType::Acp,
+                        GooseMode::Auto,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let probe = |connection: Arc<AcpConnection>, session_id: String| async move {
+            let info = connection
+                .on_get_session_info(GetSessionInfoRequest { session_id })
+                .await
+                .unwrap();
+            info.session
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("goose"))
+                .and_then(|goose| goose.get("activeRunId"))
+                .cloned()
+                .expect("session info must carry goose.activeRunId")
+        };
+        let wait_for = |connection: Arc<AcpConnection>,
+                        session_id: String,
+                        expected: serde_json::Value| async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if probe(connection.clone(), session_id.clone()).await == expected {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "session {session_id} never reported {expected}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        assert!(probe(observer.clone(), sessions[0].id.clone())
+            .await
+            .is_null());
+        assert!(probe(observer.clone(), sessions[1].id.clone())
+            .await
+            .is_null());
+
+        // Set the runs on the shared registry, which is what a prompt does; the
+        // registry accessors are available without the test-only helpers.
+        assert!(services
+            .runtime
+            .runs
+            .start_prompt_run(
+                &sessions[0].id,
+                "run-1".to_string(),
+                CancellationToken::new()
+            )
+            .is_ok());
+        assert!(services
+            .runtime
+            .runs
+            .start_prompt_run(
+                &sessions[1].id,
+                "run-2".to_string(),
+                CancellationToken::new()
+            )
+            .is_ok());
+
+        assert_eq!(
+            probe(observer.clone(), sessions[0].id.clone()).await,
+            serde_json::json!("run-1")
+        );
+        assert_eq!(
+            probe(observer.clone(), sessions[1].id.clone()).await,
+            serde_json::json!("run-2")
+        );
+
+        assert!(services
+            .runtime
+            .runs
+            .remove_agent_run(&sessions[0].id, "run-1"));
+        assert!(services
+            .runtime
+            .runs
+            .remove_agent_run(&sessions[1].id, "run-2"));
+        wait_for(
+            observer.clone(),
+            sessions[0].id.clone(),
+            serde_json::Value::Null,
+        )
+        .await;
+        wait_for(observer, sessions[1].id.clone(), serde_json::Value::Null).await;
     }
 }
