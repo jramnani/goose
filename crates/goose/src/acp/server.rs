@@ -3101,10 +3101,10 @@ extensions:
         )
         .unwrap();
 
-        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio { envs, .. }) =
-            &extensions[0]
-        else
-        {
+        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+            envs, ..
+        }) = &extensions[0]
+        else {
             panic!("expected stdio extension");
         };
         assert_eq!(
@@ -3128,10 +3128,12 @@ extensions:
         )
         .unwrap();
 
-        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio { name, envs, .. }) =
-            &extensions[0]
-        else
-        {
+        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+            name,
+            envs,
+            ..
+        }) = &extensions[0]
+        else {
             panic!("expected stdio extension");
         };
         assert_eq!(name, "zed-mcp");
