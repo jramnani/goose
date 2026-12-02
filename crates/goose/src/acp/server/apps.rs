@@ -259,9 +259,13 @@ mod tests {
         F: FnOnce(),
     {
         let root = TempDir::new().unwrap();
+        let previous = std::env::var_os("GOOSE_PATH_ROOT");
         std::env::set_var("GOOSE_PATH_ROOT", root.path());
         test();
-        std::env::remove_var("GOOSE_PATH_ROOT");
+        match previous {
+            Some(value) => std::env::set_var("GOOSE_PATH_ROOT", value),
+            None => std::env::remove_var("GOOSE_PATH_ROOT"),
+        }
     }
 
     #[test]
