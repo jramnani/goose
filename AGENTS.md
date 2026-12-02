@@ -80,6 +80,8 @@ ui/desktop/   # Electron app
 ui/text/      # deprecated ACP TUI (see ui/text/README.md)
 ```
 
+Crate families: the published oi-kit SDK is made of the `oi-kit-*` crates (`oi-kit-agent`, `oi-kit-bindings`, `oi-kit-provider-types`, `oi-kit-providers`, `oi-kit-download-manager`, `oi-kit-local-inference`, `oi-kit-context-management`) plus `goose-acp-types`; `goose`, `goose-cli`, `goose-mcp`, `goose-acp-macros`, `goose-roaming`, and `goose-test*` are the app-side crates. `goose-agent`/`goose-sdk`/`goose-providers` were renamed to `oi-kit-*` in #13447; the runtime previously in `goose`'s agent code now lives in `oi-kit-agent`.
+
 Some workspace crates, including those that make up oi-kit, are published to crates.io and expose public APIs. The authoritative list of oi-kit crates is the `release = true`, `version_group = "oi-kit"` package set in `release-plz.toml`, which drives oi-kit release; run `python3 crates/oi-kit-bindings/scripts/oi-kit-release.py crates` to print it. Other crates, such as `goose` and `goose-cli`, do not provide stable public APIs; their `pub` items are internal implementation details and may change without notice.
 
 ## Development Loop
@@ -100,7 +102,7 @@ Some workspace crates, including those that make up oi-kit, are published to cra
 
 - Test: Prefer tests/ folder, e.g. crates/goose/tests/
 - Error: Use anyhow::Result
-- Provider: Implement Provider trait see providers/base.rs
+- Provider: Implement the Provider trait — see crates/oi-kit-provider-types/src/base.rs (the source of truth), re-exported by crates/goose/src/providers/base.rs; declarative provider definitions live in crates/oi-kit-providers
 - MCP: Extensions in crates/goose-mcp/
 - UI Desktop: Use ACP SDK types or local `src/types/*` types. Do not import generated OpenAPI types/client code from `ui/desktop/src/api`
 
