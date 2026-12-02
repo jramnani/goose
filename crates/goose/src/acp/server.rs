@@ -3101,7 +3101,7 @@ extensions:
         )
         .unwrap();
 
-        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             envs, ..
         }) = &extensions[0]
         else {
@@ -3128,7 +3128,7 @@ extensions:
         )
         .unwrap();
 
-        let ExtensionConfig::External(goose_agent::extension::ExtensionConfig::Stdio {
+        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name,
             envs,
             ..

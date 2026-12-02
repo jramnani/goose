@@ -535,7 +535,9 @@ async fn unadvertised_extension_tools_are_neither_approved_nor_executed() -> Res
             if response.tool_result.as_ref().is_ok_and(|result| {
                 result.content.iter().any(|content| {
                     content.as_text().is_some_and(|text| {
-                        text.text.contains("Tool 'calculator__add' is not available")
+                        text.text.contains(
+                            "Tool 'calculator__add' was not available in this request",
+                        )
                     })
                 })
             }))
