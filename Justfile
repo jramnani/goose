@@ -26,6 +26,24 @@ release-binary:
     cargo build --release -p goose-cli --bin goose
     @just copy-binary
 
+# Build release version with the roaming (p2p ACP transport) feature enabled
+release-binary-roaming:
+    @echo "Building release version with roaming..."
+    cargo build --release -p goose-cli --bin goose --features roaming
+    @just copy-binary
+
+# Package the desktop app with a roaming-enabled goose binary
+package-ui-roaming:
+    @just release-binary-roaming
+    @echo "Packaging desktop app..."
+    cd ui/desktop && pnpm install --silent && pnpm run package
+
+# Run UI with latest roaming-enabled binary
+run-ui-roaming:
+    @just release-binary-roaming
+    @echo "Running UI..."
+    cd ui/desktop && pnpm install && pnpm run start-gui
+
 # Build Windows executable on a Windows host
 [unix]
 release-windows:
