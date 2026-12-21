@@ -37,6 +37,9 @@ package-ui-roaming:
     @just release-binary-roaming
     @echo "Packaging desktop app..."
     cd ui/desktop && pnpm install --silent && pnpm run package
+    @echo "Signing with entitlements..."
+    codesign --force --deep --sign - --entitlements ui/desktop/entitlements.plist ui/desktop/out/Goose-darwin-arm64/Goose.app
+    @echo "Done! Launch with: open ui/desktop/out/Goose-darwin-arm64/Goose.app"
 
 # Run UI with latest roaming-enabled binary
 run-ui-roaming:
