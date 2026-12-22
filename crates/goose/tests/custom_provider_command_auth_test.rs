@@ -6,6 +6,7 @@
 use goose::conversation::message::Message;
 use goose::providers::base::Provider;
 use goose::providers::{anthropic_def, openai_def};
+use goose_test_support::fixed_token_command;
 use oi_kit_providers::declarative::{AuthConfig, DeclarativeProviderConfig, ProviderEngine};
 use oi_kit_providers::model::ModelConfig;
 use serde_json::json;
@@ -38,7 +39,10 @@ fn custom_config_with_auth(base_url: &str, auth: AuthConfig) -> DeclarativeProvi
         setup_steps: vec![],
         toolshim: false,
         preserves_thinking: false,
+        openai_compat: Default::default(),
         emit_clear_thinking: false,
+        reasoning_format: Default::default(),
+        featured: false,
         setup: None,
     }
 }
@@ -105,18 +109,7 @@ async fn command_auth_credential_is_sent_as_bearer_token() {
         .mount(&server)
         .await;
 
-    let config = custom_config_with_auth(
-        &server.uri(),
-        AuthConfig {
-            command: "echo".to_string(),
-            args: vec!["test-token-123".to_string()],
-            refresh_interval: 3600,
-            timeout_seconds: None,
-            cwd: None,
-            header_name: None,
-            header_value_prefix: None,
-        },
-    );
+    let config = custom_config_with_auth(&server.uri(), fixed_token_auth_config(None, None));
     let provider = openai_def::from_custom_config(config, None).unwrap();
 
     complete(&provider).await.unwrap();
@@ -245,10 +238,14 @@ fn anthropic_config_with_auth(base_url: &str, auth: AuthConfig) -> DeclarativePr
     }
 }
 
-fn echo_auth_config(header_name: Option<&str>, header_value_prefix: Option<&str>) -> AuthConfig {
+fn fixed_token_auth_config(
+    header_name: Option<&str>,
+    header_value_prefix: Option<&str>,
+) -> AuthConfig {
+    let (command, args) = fixed_token_command("test-token-123");
     AuthConfig {
-        command: "echo".to_string(),
-        args: vec!["test-token-123".to_string()],
+        command: command.to_string(),
+        args,
         refresh_interval: 3600,
         timeout_seconds: None,
         cwd: None,
@@ -257,11 +254,62 @@ fn echo_auth_config(header_name: Option<&str>, header_value_prefix: Option<&str>
     }
 }
 
+/// reqwest strips the `Authorization` header on cross-origin redirects but
+/// leaves custom credential headers in place, so a custom `header_name` must
+/// also restrict redirects to the configured origin. Without that policy, a
+/// gateway redirect could forward the credential to another origin.
+#[tokio::test]
+async fn command_auth_custom_header_is_not_forwarded_across_origins() {
+    let redirect_target = MockServer::start().await;
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits = target_hits.clone();
+
+    // No method matcher: reqwest turns a POST into a GET when following a
+    // 302, and the request must not arrive either way.
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(move |_req: &Request| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+                .set_body_string(chat_completions_sse())
+                .insert_header("content-type", "text/event-stream")
+        })
+        .mount(&redirect_target)
+        .await;
+
+    let redirector = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "Location",
+            format!("{}/v1/chat/completions", redirect_target.uri()),
+        ))
+        .mount(&redirector)
+        .await;
+
+    let config = custom_config_with_auth(
+        &redirector.uri(),
+        fixed_token_auth_config(Some("X-Gateway-Token"), None),
+    );
+    let provider = openai_def::from_custom_config(config, None).unwrap();
+
+    let result = complete(&provider).await;
+
+    assert!(
+        result.is_err(),
+        "a redirect to another origin must fail instead of being followed"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "the redirect target must not receive any request, with or without the credential"
+    );
+}
+
 #[tokio::test]
 async fn anthropic_command_auth_sends_x_api_key_by_default() {
     let server = MockServer::start().await;
     let captured_headers = mount_anthropic_messages_endpoint(&server).await;
-    let config = anthropic_config_with_auth(&server.uri(), echo_auth_config(None, None));
+    let config = anthropic_config_with_auth(&server.uri(), fixed_token_auth_config(None, None));
     let provider = anthropic_def::from_custom_config(config, None).unwrap();
 
     complete(&provider).await.unwrap();
@@ -281,7 +329,7 @@ async fn anthropic_command_auth_honors_configured_bearer_header() {
     let captured_headers = mount_anthropic_messages_endpoint(&server).await;
     let config = anthropic_config_with_auth(
         &server.uri(),
-        echo_auth_config(Some("Authorization"), Some("Bearer ")),
+        fixed_token_auth_config(Some("Authorization"), Some("Bearer ")),
     );
     let provider = anthropic_def::from_custom_config(config, None).unwrap();
 

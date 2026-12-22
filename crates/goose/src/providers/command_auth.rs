@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use super::api_client::AuthProvider;
+use super::api_client::{ApiClient, AuthProvider};
 use crate::subprocess::configure_subprocess;
 
 const DEFAULT_AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -242,9 +242,25 @@ impl AuthProvider for CommandAuthProvider {
     }
 }
 
+/// reqwest strips the `Authorization` header when a redirect crosses to
+/// another origin, but not a custom credential header such as
+/// `X-Gateway-Token`. When the auth command overrides the header name,
+/// restrict redirects to the configured origin so the credential cannot be
+/// forwarded to another server.
+pub(crate) fn restrict_redirects_if_custom_header(
+    api_client: ApiClient,
+    auth_config: &AuthConfig,
+) -> Result<ApiClient> {
+    if auth_config.header_name.is_some() {
+        return api_client.with_same_origin_redirects();
+    }
+    Ok(api_client)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goose_test_support::fixed_token_command;
 
     fn auth_config(
         command: impl Into<String>,
@@ -331,8 +347,8 @@ mod tests {
 
     #[tokio::test]
     async fn uses_engine_defaults_when_config_does_not_set_header() {
-        let provider =
-            CommandAuthProvider::new(&auth_config("echo", vec!["abc"], 3600), "x-api-key", "");
+        let (command, args) = fixed_token_command("abc");
+        let provider = CommandAuthProvider::new(&auth_config(command, args, 3600), "x-api-key", "");
 
         let (header_name, header_value) = provider.get_auth_header().await.unwrap();
 
@@ -342,7 +358,8 @@ mod tests {
 
     #[tokio::test]
     async fn config_header_name_and_prefix_override_engine_defaults() {
-        let mut config = auth_config("echo", vec!["abc"], 3600);
+        let (command, args) = fixed_token_command("abc");
+        let mut config = auth_config(command, args, 3600);
         config.header_name = Some("Authorization".to_string());
         config.header_value_prefix = Some("Bearer ".to_string());
         let provider = CommandAuthProvider::new(&config, "x-api-key", "");
@@ -355,7 +372,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_config_prefix_overrides_engine_default_prefix() {
-        let mut config = auth_config("echo", vec!["abc"], 3600);
+        let (command, args) = fixed_token_command("abc");
+        let mut config = auth_config(command, args, 3600);
         config.header_value_prefix = Some(String::new());
         let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ");
 
